@@ -50,11 +50,13 @@ to compute distances between 2 sets of samples.
 """
 import numpy as np
 import pandas as pd
+import statistics as stats
 
 from sklearn.base import BaseEstimator
 from sklearn.base import ClassifierMixin
 
 from sklearn.model_selection import BaseCrossValidator
+from sklearn.utils.multiclass import type_of_target
 
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
@@ -82,6 +84,23 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(
+            self,
+            X,
+            y,
+            ensure_2d=True,
+            dtype="numeric",
+        )
+
+        target_type = type_of_target(y)
+        if target_type == "continuous":
+            raise ValueError("Unknown label type: continuous")
+
+        self.X_train_ = X
+        self.y_train_ = y
+        self.classes_ = np.unique(y)
+        check_is_fitted(self, attributes=["X_train_", "y_train_"])
+
         return self
 
     def predict(self, X):
@@ -97,7 +116,21 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self, attributes=["X_train_", "y_train_"])
+        X = validate_data(
+            self,
+            X,
+            ensure_2d=True,
+            dtype="numeric",
+            reset=False,
+        )
+
+        distances = pairwise_distances(X, self.X_train_)
+        sorted_idx = np.argsort(distances, axis=1)
+        nearest_idx = sorted_idx[:, :self.n_neighbors]
+        nearest_labels = self.y_train_[nearest_idx]
+        y_pred = np.array([stats.mode(row) for row in nearest_labels])
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +148,10 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        y_pred = self.predict(X)
+        correct_predictions = np.sum(y_pred == y)
+        accuracy = correct_predictions / y.shape[0]
+        return accuracy
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +191,15 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == "index":
+            time_column = pd.Series(X.index)
+        else:
+            time_column = X[self.time_col]
+
+        time_column = time_column.dt.to_period("M")
+        unique_months = time_column.drop_duplicates().sort_values()
+
+        return len(unique_months) - 1
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +221,24 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col == 'index':
+            time_column = pd.Series(X.index)
+        else:
+            time_column = X[self.time_col]
 
-        n_samples = X.shape[0]
+        if not pd.api.types.is_datetime64_any_dtype(time_column):
+            raise ValueError("Column must be of a datetime type")
+
+        months = time_column.dt.to_period('M')
+
+        unique_months = months.sort_values().unique()
         n_splits = self.get_n_splits(X, y, groups)
+
         for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+            train_mask = (months == unique_months[i])
+            test_mask = (months == unique_months[i + 1])
+
+            idx_train = np.where(train_mask)[0]
+            idx_test = np.where(test_mask)[0]
+
+            yield idx_train, idx_test
